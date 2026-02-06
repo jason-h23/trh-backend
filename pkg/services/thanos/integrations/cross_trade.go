@@ -39,6 +39,8 @@ type CrossTradeBridgeIntegration struct {
 		UpdateIntegrationStatus(id string, status entities.DeploymentStatus) error
 		UpdateIntegrationStatusWithReason(id string, status entities.DeploymentStatus, reason string) error
 		GetInstalledIntegration(stackId, integrationType string) (*entities.IntegrationEntity, error)
+		GetUninstallableIntegration(stackId, integrationType string) (*entities.IntegrationEntity, error)
+		DeleteIntegration(id string) error
 		UpdateConfig(id string, config json.RawMessage) error
 		UpdateMetadataAfterInstalled(id string, metadata entities.IntegrationInfo) error
 	}
@@ -66,6 +68,8 @@ func NewCrossTradeBridgeIntegration(
 		UpdateIntegrationStatus(id string, status entities.DeploymentStatus) error
 		UpdateIntegrationStatusWithReason(id string, status entities.DeploymentStatus, reason string) error
 		GetInstalledIntegration(stackId, integrationType string) (*entities.IntegrationEntity, error)
+		GetUninstallableIntegration(stackId, integrationType string) (*entities.IntegrationEntity, error)
+		DeleteIntegration(id string) error
 		UpdateConfig(id string, config json.RawMessage) error
 		UpdateMetadataAfterInstalled(id string, metadata entities.IntegrationInfo) error
 	},
@@ -205,7 +209,7 @@ func (b *CrossTradeBridgeIntegration) Uninstall(ctx context.Context, stackId str
 
 	logPath := utils.GetLogPath(stack.ID, "uninstall-cross-trade")
 
-	CrossTradeBridgeIntegration, _ := b.integrationRepo.GetInstalledIntegration(stack.ID.String(), enum.IntegrationTypeCrossTrade.String())
+	CrossTradeBridgeIntegration, _ := b.integrationRepo.GetUninstallableIntegration(stack.ID.String(), enum.IntegrationTypeCrossTrade.String())
 	if CrossTradeBridgeIntegration == nil {
 		return &entities.Response{
 			Status:  http.StatusNotFound,
@@ -296,9 +300,22 @@ func (b *CrossTradeBridgeIntegration) installTask(ctx context.Context, stack *en
 	crossTradeIntegrationOutput, err := thanos.InstallCrossTradeBridge(ctx, sdkClient, &request)
 	if err != nil {
 		logger.Error("failed to install cross trade", zap.String("plugin", enum.IntegrationTypeCrossTrade.String()), zap.Error(err))
-		if updateErr := b.integrationRepo.UpdateIntegrationStatusWithReason(CrossTradeBridgeIntegration.ID.String(), entities.DeploymentStatusFailed, err.Error()); updateErr != nil {
-			logger.Error("failed to update integration status", zap.String("plugin", enum.IntegrationTypeCrossTrade.String()), zap.Error(updateErr), zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()))
+
+		// Auto cleanup: attempt to remove any partially created resources
+		logger.Info("attempting automatic cleanup of failed cross trade installation", zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()))
+		if cleanupErr := thanos.UninstallCrossTradeBridge(ctx, sdkClient); cleanupErr != nil {
+			logger.Warn("automatic cleanup failed", zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()), zap.Error(cleanupErr))
+			reason := fmt.Sprintf("installation failed: %s; cleanup failed: %s", err.Error(), cleanupErr.Error())
+			if updateErr := b.integrationRepo.UpdateIntegrationStatusWithReason(CrossTradeBridgeIntegration.ID.String(), entities.DeploymentStatusFailed, reason); updateErr != nil {
+				logger.Error("failed to update integration status", zap.String("plugin", enum.IntegrationTypeCrossTrade.String()), zap.Error(updateErr), zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()))
+			}
+		} else {
+			logger.Info("automatic cleanup successful, removing integration record", zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()))
+			if deleteErr := b.integrationRepo.DeleteIntegration(CrossTradeBridgeIntegration.ID.String()); deleteErr != nil {
+				logger.Error("failed to delete integration after cleanup", zap.String("integrationId", CrossTradeBridgeIntegration.ID.String()), zap.Error(deleteErr))
+			}
 		}
+
 		deploymentStatus := entities.DeploymentRunStatusFailed
 		if errors.Is(err, context.Canceled) {
 			deploymentStatus = entities.DeploymentRunStatusStopped
